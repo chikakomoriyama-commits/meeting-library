@@ -570,8 +570,11 @@ async function resolveTopics(names){
 }
 
 /* ============ CLAUDE API ============ */
-async function callClaude(system, user, maxTokens=4000){
+/* schema を渡すと Structured Outputs で「必ず正しいJSON」を返させる */
+async function callClaude(system, user, maxTokens=4000, schema=null){
   const key = localStorage.getItem('ml_anthropic_key');
+  const body = { model: CLAUDE_MODEL, max_tokens: maxTokens, system, messages:[{role:'user',content:user}] };
+  if(schema) body.output_config = { format: { type:'json_schema', schema } };
   const res = await fetch('https://api.anthropic.com/v1/messages', {
     method:'POST',
     headers:{
@@ -580,7 +583,7 @@ async function callClaude(system, user, maxTokens=4000){
       'anthropic-version':'2023-06-01',
       'anthropic-dangerous-direct-browser-access':'true',
     },
-    body: JSON.stringify({ model: CLAUDE_MODEL, max_tokens: maxTokens, system, messages:[{role:'user',content:user}] }),
+    body: JSON.stringify(body),
   });
   if(!res.ok){
     const e = await res.json().catch(()=>({}));
@@ -591,8 +594,34 @@ async function callClaude(system, user, maxTokens=4000){
   if(data.stop_reason === 'max_tokens'){
     throw new Error('AIの返答が長すぎて途中で切れました(上限 ' + maxTokens + ' トークン)。文字起こしを前半・後半に分けて取り込んでください。');
   }
+  if(data.stop_reason === 'refusal'){
+    throw new Error('AIが処理を断りました。内容を確認してもう一度お試しください。');
+  }
   return text;
 }
+
+/* Structured Outputs 用のJSONスキーマ */
+function contentSchema(keys, requireAll){
+  const properties = {};
+  keys.forEach(k=>{ properties[k] = { type:'string' }; });
+  const s = { type:'object', properties, additionalProperties:false };
+  if(requireAll) s.required = [...keys];
+  return s;
+}
+const ACTIONS_SCHEMA = {
+  type:'array',
+  items:{
+    type:'object',
+    properties:{
+      text:{ type:'string' },
+      owner:{ type:'string' },
+      due:{ anyOf:[{ type:'string' },{ type:'null' }] },
+      done:{ type:'boolean' },
+    },
+    required:['text','owner','due','done'],
+    additionalProperties:false,
+  },
+};
 
 /* AIの返答からJSONを取り出す(文字列内の生の改行・タブも修復して読む) */
 function escapeControlCharsInStrings(str, fixQuotes){
@@ -700,7 +729,23 @@ ${topicList}
 
 ## 文字起こし
 ${transcript.slice(0, 150000)}`;
-  const raw = await callClaude(system, user, 20000);
+  const sectionKeys = new Set(['overview','purpose','points','actions']);
+  categories.forEach(c=>(c.template?.sections||[]).forEach(k=>sectionKeys.add(k)));
+  const schema = {
+    type:'object',
+    properties:{
+      title:{ type:'string' },
+      category:{ type:'string' },
+      topics:{ type:'array', items:{ type:'string' } },
+      attendees:{ type:'array', items:{ type:'string' } },
+      content: contentSchema([...sectionKeys], false),
+      short_summary:{ anyOf:[{ type:'string' },{ type:'null' }] },
+      open_actions: ACTIONS_SCHEMA,
+    },
+    required:['title','category','topics','attendees','content','short_summary','open_actions'],
+    additionalProperties:false,
+  };
+  const raw = await callClaude(system, user, 20000, schema);
   const parsed = parseAIJson(raw);
   if(userTitle) parsed.title = userTitle;
   return parsed;
@@ -956,7 +1001,18 @@ ${NAME_RULES}
 
 ## 入力データ
 ${JSON.stringify({ title: currentMeeting.title, content: currentSummary.content, attendees: currentMeeting.attendees||[], open_actions: currentSummary.open_actions||[] }, null, 2)}`;
-    const raw = await callClaude(system, user, 20000);
+    const schema = {
+      type:'object',
+      properties:{
+        title:{ type:'string' },
+        content: contentSchema(Object.keys(currentSummary.content||{}), true),
+        attendees:{ type:'array', items:{ type:'string' } },
+        open_actions: ACTIONS_SCHEMA,
+      },
+      required:['title','content','attendees','open_actions'],
+      additionalProperties:false,
+    };
+    const raw = await callClaude(system, user, 20000, schema);
     const fixed = parseAIJson(raw);
     const acts = (fixed.open_actions||[]).map((a,i)=>({ ...(currentSummary.open_actions?.[i]||{}), text: a.text, owner: a.owner }));
     const { error: e1 } = await supabase.from('summaries').update({ content: fixed.content, open_actions: acts }).eq('id', currentSummary.id);
@@ -990,7 +1046,7 @@ async function remapToCategory(){
 
 ## 既存サマリー
 ${JSON.stringify(currentSummary.content, null, 2)}`;
-    const raw = await callClaude(system, user, 12000);
+    const raw = await callClaude(system, user, 12000, contentSchema(tpl.map(s=>s.key), true));
     const newContent = parseAIJson(raw);
     const { error } = await supabase.from('summaries').update({ content: newContent }).eq('id', currentSummary.id);
     if(error) throw error;
