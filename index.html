@@ -847,7 +847,7 @@ function renderSummary(){
   // attachments
   html += `<div class="panel"><h3>ミーティング資料</h3>
     <div id="attach-list"><div class="gen-status" style="padding:12px 0;"><span class="spinner dark"></span><span>読み込み中…</span></div></div>
-    <div class="drop-zone" id="attach-drop" style="margin-top:12px;padding:18px;font-size:12px;">資料をドロップ、またはクリックして選択(PDF・画像・Word・Excel など何でも)</div>
+    <div class="drop-zone" id="attach-drop" style="margin-top:12px;padding:18px;font-size:12px;">資料をドロップ、またはクリックして選択(PDF・画像・Word・Excel・HTML など)</div>
     <input type="file" id="attach-input" multiple class="hidden">
   </div>`;
   main.innerHTML = html;
@@ -1209,9 +1209,50 @@ async function uploadAttachments(files){
   loadAttachments();
 }
 async function openAttachment(path){
+  const ext = splitExt(path.split('/').pop()).ext.toLowerCase();
+  if(ext === 'html' || ext === 'htm'){
+    await openHtmlAttachment(path);
+    return;
+  }
   const { data, error } = await supabase.storage.from('meeting-files').createSignedUrl(path, 60*60);
   if(error){ toast('リンク作成エラー: '+error.message, true); return; }
   window.open(data.signedUrl, '_blank');
+}
+async function openHtmlAttachment(path){
+  // クリック直後にタブを開き、ダウンロード後のポップアップブロックを避ける。
+  const preview = window.open('about:blank', '_blank');
+  if(!preview){ toast('プレビューを開くにはポップアップを許可してください', true); return; }
+  preview.opener = null;
+  const doc = preview.document;
+  doc.documentElement.lang = 'ja';
+  doc.title = displayName(path);
+  doc.body.textContent = '資料を読み込み中…';
+  try{
+    const { data, error } = await supabase.storage.from('meeting-files').download(path);
+    if(error) throw error;
+    if(preview.closed) return;
+
+    const bytes = await data.arrayBuffer();
+    if(preview.closed) return;
+    // UTF-8 以外は元のバイト列を使い、BOM や HTML 内の文字コード宣言に従う。
+    let type = 'text/html;charset=utf-8';
+    try{ new TextDecoder('utf-8', { fatal:true }).decode(bytes); }
+    catch{ type = 'text/html'; }
+    const url = URL.createObjectURL(new Blob([bytes], { type }));
+    preview.addEventListener('pagehide', ()=> URL.revokeObjectURL(url), { once:true });
+
+    const frame = doc.createElement('iframe');
+    frame.title = doc.title;
+    // 添付資料は独立したフレームに表示し、スクリプトの実行を許可しない。
+    frame.setAttribute('sandbox', '');
+    frame.style.cssText = 'display:block;width:100%;height:100vh;border:0';
+    frame.src = url;
+    doc.body.style.margin = '0';
+    doc.body.replaceChildren(frame);
+  }catch(err){
+    if(!preview.closed) doc.body.textContent = '資料を開けませんでした。タブを閉じて、もう一度お試しください。';
+    toast('資料の読み込みエラー: ' + (err.message||err), true);
+  }
 }
 async function deleteAttachment(id, path){
   if(!confirm('この資料を削除しますか?')) return;
