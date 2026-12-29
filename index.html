@@ -121,6 +121,15 @@
   .modal textarea{min-height:140px;resize:vertical;}
   .modal input:focus,.modal textarea:focus{outline:none;border-color:var(--accent);}
   .modal-actions{display:flex;justify-content:flex-end;gap:10px;margin-top:18px;}
+  .attach-name{padding:0;border:0;background:none;color:inherit;font:inherit;text-align:left;text-decoration:underline;cursor:pointer;overflow-wrap:anywhere;}
+  .attachment-preview{width:min(1080px,calc(100% - 24px));height:calc(100% - 24px);max-height:90dvh;padding:0;border:1px solid var(--border);border-radius:var(--radius-lg);background:var(--surface);color:var(--text);box-shadow:var(--shadow);}
+  .attachment-preview[open]{display:flex;flex-direction:column;}
+  .attachment-preview::backdrop{background:rgba(46,42,34,.35);}
+  .attachment-preview-header{display:flex;align-items:center;justify-content:space-between;gap:8px 16px;flex-wrap:wrap;padding:12px 16px;border-bottom:1px solid var(--border);}
+  .attachment-preview-header h2{flex:1 1 200px;min-width:0;margin:0;font-size:14px;overflow-wrap:anywhere;}
+  .attachment-preview-header form{display:flex;gap:8px;}
+  .attachment-preview-header a{text-decoration:none;}
+  .attachment-preview iframe{display:block;width:100%;flex:1;min-height:0;border:0;}
   .drop-zone{border:2px dashed var(--border);border-radius:var(--radius-md);padding:26px;text-align:center;color:var(--text-muted);font-size:12.5px;cursor:pointer;transition:border-color .15s;background:var(--surface-soft);}
   .drop-zone:hover,.drop-zone.over{border-color:var(--accent);color:var(--accent-deep);}
   .or-sep{text-align:center;font-size:11px;color:var(--text-faint);margin:14px 0;font-weight:700;}
@@ -1155,7 +1164,7 @@ async function loadAttachments(){
     <div class="action-row" style="align-items:center;">
       <span style="font-size:16px;">${fileIcon(a.file_path)}</span>
       <div class="action-text">
-        <span class="attach-name" data-path="${esc(a.file_path)}" style="cursor:pointer;text-decoration:underline;">${esc(displayName(a.file_path))}</span>
+        <button type="button" class="attach-name" data-path="${esc(a.file_path)}">${esc(displayName(a.file_path))}</button>
         <div class="action-owner">${new Date(a.created_at).toLocaleDateString('ja-JP')}</div>
       </div>
       <button class="btn btn-sm btn-ghost btn-danger attach-del" data-id="${a.id}" data-path="${esc(a.file_path)}" title="削除">✕</button>
@@ -1219,39 +1228,57 @@ async function openAttachment(path){
   window.open(data.signedUrl, '_blank');
 }
 async function openHtmlAttachment(path){
-  // クリック直後にタブを開き、ダウンロード後のポップアップブロックを避ける。
-  const preview = window.open('about:blank', '_blank');
-  if(!preview){ toast('プレビューを開くにはポップアップを許可してください', true); return; }
-  preview.opener = null;
-  const doc = preview.document;
-  doc.documentElement.lang = 'ja';
-  doc.title = displayName(path);
-  doc.body.textContent = '資料を読み込み中…';
+  const name = displayName(path);
+  const preview = document.createElement('dialog');
+  preview.className = 'attachment-preview';
+  preview.setAttribute('aria-labelledby', 'attachment-preview-title');
+  preview.innerHTML = `
+    <header class="attachment-preview-header">
+      <h2 id="attachment-preview-title"></h2>
+      <form method="dialog">
+        <a class="btn btn-sm hidden">ダウンロード</a>
+        <button class="btn btn-sm" autofocus>閉じる</button>
+      </form>
+    </header>
+    <div class="gen-status" role="status">資料を読み込み中…</div>`;
+  preview.querySelector('h2').textContent = name;
+  const status = preview.querySelector('[role="status"]');
+  let url;
+  preview.addEventListener('close', ()=>{
+    preview.remove();
+    if(url) URL.revokeObjectURL(url);
+  }, { once:true });
+  document.body.append(preview);
+  preview.showModal();
+
   try{
     const { data, error } = await supabase.storage.from('meeting-files').download(path);
     if(error) throw error;
-    if(preview.closed) return;
+    if(!preview.open) return;
 
     const bytes = await data.arrayBuffer();
-    if(preview.closed) return;
+    if(!preview.open) return;
     // UTF-8 以外は元のバイト列を使い、BOM や HTML 内の文字コード宣言に従う。
     let type = 'text/html;charset=utf-8';
     try{ new TextDecoder('utf-8', { fatal:true }).decode(bytes); }
     catch{ type = 'text/html'; }
-    const url = URL.createObjectURL(new Blob([bytes], { type }));
-    preview.addEventListener('pagehide', ()=> URL.revokeObjectURL(url), { once:true });
+    url = URL.createObjectURL(new Blob([bytes], { type }));
 
-    const frame = doc.createElement('iframe');
-    frame.title = doc.title;
+    const frame = document.createElement('iframe');
+    frame.title = name;
     // 添付資料は独立したフレームに表示し、スクリプトの実行を許可しない。
     frame.setAttribute('sandbox', '');
-    frame.style.cssText = 'display:block;width:100%;height:100vh;border:0';
     frame.src = url;
-    doc.body.style.margin = '0';
-    doc.body.replaceChildren(frame);
+    status.replaceWith(frame);
+
+    const download = preview.querySelector('a');
+    download.href = url;
+    download.download = name;
+    download.classList.remove('hidden');
   }catch(err){
-    if(!preview.closed) doc.body.textContent = '資料を開けませんでした。タブを閉じて、もう一度お試しください。';
-    toast('資料の読み込みエラー: ' + (err.message||err), true);
+    if(!preview.open) return;
+    status.textContent = '資料を開けませんでした。閉じてから、もう一度お試しください。';
+    console.error('資料の読み込みエラー', err);
   }
 }
 async function deleteAttachment(id, path){
